@@ -11,43 +11,54 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig, DATA_DIR } from '../src/lib/config.js';
-import { sendMessage, sendPhoto, sendSticker, setApiBaseUrl } from '../src/lib/api.js';
+import { sendAttachment, sendMessage, sendPhoto, sendSticker, setApiBaseUrl } from '../src/lib/api.js';
 import { resolveOutboundImage } from '../src/lib/outbound-media.js';
 import { parseEndpoint } from '../src/lib/session-group.js';
 import { outboundDenialReason } from '../src/lib/outbound.js';
 import { findLoggedMessage, hasLoggedGroupRecord } from '../src/lib/context.js';
+import { openAttachments, parseDeliveryPacket } from '../src/lib/native-attachments.js';
 
 const MAX_LENGTH = 2000;
 
 const args = process.argv.slice(2);
-if (args.length < 1) {
-  console.error('Usage: send.js <endpoint_id> [message]');
-  console.error('       echo "message" | send.js <endpoint_id>');
-  process.exit(1);
+let packet;
+if (args.length === 0) {
+  try {
+    const raw = await readStdin(5000, true);
+    packet = parseDeliveryPacket(raw);
+  } catch {
+    console.error('Error: invalid or incomplete C4 delivery packet');
+    console.error('Usage: send.js <endpoint_id> [message] or send.js < delivery-packet.json');
+    process.exit(1);
+  }
 }
 
-const endpointRaw = args[0];
+const endpointRaw = packet?.endpoint_id ?? args[0];
 const cliMessage = args.slice(1).join(' ');
 
-function readStdin(timeoutMs) {
-  return new Promise((resolve) => {
+function readStdin(timeoutMs, requireEof = false) {
+  return new Promise((resolve, reject) => {
     if (process.stdin.isTTY) {
       resolve('');
       return;
     }
     let data = '';
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
+    const append = chunk => { data += chunk; };
+    const finish = error => {
       clearTimeout(timer);
+      process.stdin.off('data', append);
+      process.stdin.off('end', finish);
+      process.stdin.off('error', finish);
       process.stdin.pause();
-      resolve(data);
+      if (error) reject(error);
+      else resolve(data);
     };
-    const timer = setTimeout(finish, timeoutMs);
+    const timer = setTimeout(() => finish(requireEof ? new Error('Timed out reading delivery packet') : undefined),
+      timeoutMs);
     process.stdin.setEncoding('utf8');
-    process.stdin.on('data', chunk => { data += chunk; });
+    process.stdin.on('data', append);
     process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
   });
 }
 
@@ -122,6 +133,8 @@ function splitMessage(text, maxLen) {
         if (lastSpace > maxLen * 0.3) breakAt = lastSpace;
       }
     }
+    if (/[\uD800-\uDBFF]/u.test(remaining[breakAt - 1]) &&
+        /[\uDC00-\uDFFF]/u.test(remaining[breakAt])) breakAt--;
     const part = remaining.substring(0, breakAt).trim();
     remaining = remaining.substring(breakAt).trim();
     if (part.length > 0) chunks.push(part);
@@ -179,9 +192,13 @@ function extractMessageId(result) {
 }
 
 // Emit a single machine-parseable delivery receipt for C4 correlation.
-function emitReceipt({ status, type, messageIds = [], chunks, error }) {
+function emitReceipt({ status, type, messageIds = [], chunks, attachments, attachmentsSent, error }) {
   const receipt = { status, type, chatId, correlationId, messageIds, ts: Date.now() };
   if (chunks !== undefined) receipt.chunks = chunks;
+  if (attachments !== undefined) {
+    receipt.attachments = attachments;
+    receipt.attachmentsSent = attachmentsSent;
+  }
   if (error) receipt.error = error;
   console.log('RECEIPT ' + JSON.stringify(receipt));
 }
@@ -214,9 +231,8 @@ function truncateForLog(value, maxLength = 1000) {
   return `${text.slice(0, maxLength - 3)}...`;
 }
 
-async function sendText(text) {
+async function sendText(text, messageIds = []) {
   const chunks = splitMessage(stripMarkdown(text), MAX_LENGTH);
-  const messageIds = [];
   for (let i = 0; i < chunks.length; i++) {
     const result = await sendMessage(botToken, chatId, chunks[i]);
     const id = extractMessageId(result);
@@ -227,18 +243,43 @@ async function sendText(text) {
   return { chunks: chunks.length, messageIds };
 }
 
-async function main() {
-  const stdinData = await readStdin(cliMessage ? 100 : 5000);
-  const message = stdinData.trim() || cliMessage;
+async function sendNativeAttachments(attachments, message, delivery) {
+  const files = await openAttachments(attachments);
+  try {
+    const plainText = stripMarkdown(message).trim();
+    const overflow = plainText.length > MAX_LENGTH;
+    if (overflow) {
+      await sendText(message, delivery.messageIds);
+      await recordOutgoing(message);
+    }
+    for (const [index, file] of files.entries()) {
+      const caption = index === 0 && !overflow ? plainText : '';
+      const result = await sendAttachment(botToken, chatId, file, caption);
+      const id = extractMessageId(result);
+      if (id !== null) delivery.messageIds.push(id);
+      delivery.attachmentsSent++;
+      await recordOutgoing(caption || (file.kind === 'image' ? '[sent a photo]' : '[sent a file]'));
+    }
+  } finally {
+    await Promise.allSettled(files.map(file => file.handle.close()));
+  }
+}
 
-  if (!message) {
+async function main() {
+  const message = packet ? packet.content.trim() : (await readStdin(cliMessage ? 100 : 5000)).trim() || cliMessage;
+  const attachments = packet?.attachments;
+
+  if (!message && !attachments) {
     console.error('Error: no message provided');
     process.exit(1);
   }
 
-  let receiptType = 'text';
+  let receiptType = attachments ? 'attachments' : 'text';
+  const attachmentDelivery = attachments
+    ? { attachments: attachments.length, attachmentsSent: 0, messageIds: [] }
+    : {};
   try {
-    if (message.trim() === '[SKIP]') {
+    if (!attachments && message.trim() === '[SKIP]') {
       markTypingDone();
       emitReceipt({ status: 'skipped', type: 'text' });
       console.log('Skipped (smart mode)');
@@ -249,9 +290,16 @@ async function main() {
     const denied = outboundDenialReason(config, parsed, findLoggedMessage, hasLoggedGroupRecord);
     if (denied) {
       markTypingDone();
-      emitReceipt({ status: 'failed', type: receiptType, error: `outbound blocked: ${denied}` });
+      emitReceipt({ status: 'failed', type: receiptType, ...attachmentDelivery, error: `outbound blocked: ${denied}` });
       console.error(`Error: outbound blocked: ${denied}`);
       process.exit(1);
+    }
+
+    if (attachments) {
+      await sendNativeAttachments(attachments, message, attachmentDelivery);
+      markTypingDone();
+      emitReceipt({ status: 'sent', type: receiptType, ...attachmentDelivery });
+      return;
     }
 
     if (message.startsWith('[MEDIA:image]')) {
@@ -288,7 +336,7 @@ async function main() {
   } catch (err) {
     markTypingDone();
     const error = formatReceiptError(err);
-    emitReceipt({ status: 'failed', type: receiptType, error });
+    emitReceipt({ status: 'failed', type: receiptType, ...attachmentDelivery, error });
     console.error(`Error: ${error}`);
     process.exit(1);
   }

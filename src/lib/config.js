@@ -5,10 +5,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const HOME = process.env.HOME;
-export const DATA_DIR = path.join(HOME, 'zylos/components/zalo');
+const ZYLOS_ROOT = process.env.ZYLOS_DATA_DIR ? process.env.ZYLOS_DIR || '/zylos' : path.join(process.env.HOME, 'zylos');
+export const DATA_DIR = process.env.ZYLOS_DATA_DIR || path.join(ZYLOS_ROOT, 'components/zalo');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
-const ENV_PATH = path.join(HOME, 'zylos/.env');
+const ENV_PATH = path.join(ZYLOS_ROOT, '.env');
 
 export const DEFAULT_CONFIG = {
   enabled: true,

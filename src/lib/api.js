@@ -2,7 +2,7 @@
  * Zalo Bot Platform API client
  *
  * Wraps Zalo Bot Platform endpoints.
- * All methods are POST with JSON body. URL pattern: /bot{TOKEN}/{method}
+ * Methods use POST with JSON or multipart data. URL pattern: /bot{TOKEN}/{method}
  */
 
 import { isPrivateIp } from './ip.js';
@@ -102,10 +102,12 @@ async function apiCall(token, method, body = {}, timeoutMs = DEFAULT_TIMEOUT) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
+    const multipart = body instanceof FormData;
     const resp = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      headers: multipart ? undefined : { 'Content-Type': 'application/json' },
+      body: multipart ? body : JSON.stringify(body),
+      ...(multipart ? { redirect: 'error' } : {}),
       signal: controller.signal
     });
     clearTimeout(timer);
@@ -157,6 +159,16 @@ export function sendMessage(token, chatId, text) {
 export function sendPhoto(token, chatId, photoUrl) {
   validatePhotoUrl(photoUrl);
   return apiCall(token, 'sendPhoto', { chat_id: chatId, photo: photoUrl });
+}
+
+export function sendAttachment(token, chatId, { kind, blob, name }, caption) {
+  const image = kind === 'image';
+  const body = new FormData();
+  body.set('chat_id', chatId);
+  body.set(image ? 'photo' : 'file', blob, name);
+  if (!image) body.set('file_name', name);
+  if (caption) body.set('caption', caption);
+  return apiCall(token, image ? 'sendPhoto' : 'sendFile', body);
 }
 
 export function sendSticker(token, chatId, sticker) {

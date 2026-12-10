@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Added
+- Native C4 stdin attachment delivery. Images and files are uploaded to Zalo
+  directly, in order. The first attachment carries the caption when it fits
+  Zalo's 2,000-character limit. Longer text is delivered in text chunks first.
+  Delivery receipts include the number of attachments confirmed by Zalo and
+  any message IDs returned before a failure.
+
 ## [0.2.0] - 2026-11-16
 
 ### Added

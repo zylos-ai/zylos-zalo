@@ -1,6 +1,6 @@
 ---
 name: zalo
-version: 0.2.0
+version: 0.3.0
 description: >-
   Zalo Bot Platform communication channel (polling + webhook modes).
   Use when: (1) replying to Zalo messages (DM or allowed group),
@@ -11,6 +11,11 @@ description: >-
   (6) troubleshooting Zalo bot connection, polling, webhook, and local permission issues with doctor diagnostics.
   Config at ~/zylos/components/zalo/config.json. Service: pm2 zylos-zalo.
 type: communication
+
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
 
 lifecycle:
   npm: false
@@ -59,6 +64,8 @@ Zalo Bot Platform messaging component for Zylos Agent.
 Depends on: comm-bridge (C4 message routing).
 
 ## Sending Messages
+
+Send attachments per the comm-bridge rules.
 
 Via C4 Bridge (always use stdin form):
 ```bash

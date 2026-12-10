@@ -18,7 +18,7 @@ function writeRuntimeFiles(home, { token = 'test-internal-token', port = 9 } = {
 }
 
 test('send script validates CLI arguments and token presence', async () => {
-  let result = await runNode(['scripts/send.js']);
+  let result = await runNode(['scripts/send.js'], { input: '' });
   assert.equal(result.code, 1);
   assert.match(result.stderr, /Usage: send\.js/);
 
@@ -31,6 +31,157 @@ test('send script validates CLI arguments and token presence', async () => {
   } finally {
     cleanupDir(home);
   }
+});
+
+function deliveryPacket(content, attachments) {
+  return {
+    version: 1,
+    c4_id: '9223372036854775807',
+    channel: 'zalo',
+    endpoint_id: 'chat1|type:dm|req:packet-1',
+    session_group: 'zalo:dm-chat1',
+    content,
+    ...(attachments === undefined ? {} : { attachments })
+  };
+}
+
+async function runPacket(home, packet, env = {}) {
+  const log = path.join(home, 'fetch.log');
+  fs.writeFileSync(log, '');
+  const result = await runNode([
+    '--import', path.join(repoRoot, 'test/fixtures/mock-fetch.js'), 'scripts/send.js'
+  ], { env: { HOME: home, ZALO_FETCH_LOG: log, ...env }, input: JSON.stringify(packet) });
+  const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const api = calls.filter(call => call.url.startsWith('https://bot-api.'));
+  const receipt = result.stdout.split('\n').find(line => line.startsWith('RECEIPT '));
+  return { ...result, calls, api, receipt: receipt ? JSON.parse(receipt.slice(8)) : undefined };
+}
+
+test('C4 stdin sends the image and body in one multipart request and preserves file names and order', async t => {
+  const home = makeTempHome();
+  t.after(() => cleanupDir(home));
+  writeConfig(home, { botToken: 'test-token' });
+  writeRuntimeFiles(home);
+  const image = { kind: 'image', path: path.join(home, 'photo.png'), name: 'photo.png' };
+  const file = { kind: 'file', path: path.join(home, 'actual.txt'), name: 'report.txt' };
+  const png = '89504e470d0a1a0a0000000d49484452';
+  fs.writeFileSync(image.path, Buffer.from(png, 'hex'));
+  fs.writeFileSync(file.path, 'report');
+
+  const photo = await runPacket(home, deliveryPacket('**hello**', [image]));
+  assert.equal(photo.code, 0, photo.stderr);
+  assert.equal(photo.api.length, 1);
+  assert.match(photo.api[0].url, /\/sendPhoto$/);
+  assert.deepEqual(photo.api[0].body, {
+    chat_id: 'chat1', photo: { name: 'photo.png', type: 'image/png', bytes: png }, caption: 'hello'
+  });
+  assert.ok(photo.calls.some(call => call.url.endsWith('/internal/record-outgoing')));
+  assert.equal(photo.calls.length, 2);
+  assert.equal(photo.receipt.correlationId, 'packet-1');
+  assert.equal(photo.receipt.attachmentsSent, 1);
+  assert.ok(fs.existsSync(path.join(home, DATA_SUBDIR, 'typing/packet-1.done')));
+
+  const files = await runPacket(home, deliveryPacket('', [file, { ...file, name: 'second.txt' }]));
+  assert.equal(files.code, 0, files.stderr);
+  assert.deepEqual(files.api.map(call => call.url.split('/').at(-1)), ['sendFile', 'sendFile']);
+  assert.deepEqual(files.api.map(call => call.body.file_name), ['report.txt', 'second.txt']);
+  assert.deepEqual(files.api[0].body.file, {
+    name: 'report.txt', type: 'application/octet-stream', bytes: Buffer.from('report').toString('hex')
+  });
+  assert.ok(files.api.every(call => !Object.hasOwn(call.body, 'caption')));
+  assert.deepEqual(files.receipt.messageIds, ['upload-1', 'upload-2']);
+
+  const gif = { kind: 'image', path: path.join(home, 'animation.gif'), name: 'animation.gif' };
+  fs.writeFileSync(gif.path, 'GIF89a');
+  const animation = await runPacket(home, deliveryPacket('animation', [gif]));
+  assert.equal(animation.code, 0, animation.stderr);
+  assert.equal(animation.api.length, 1);
+  assert.match(animation.api[0].url, /\/sendFile$/);
+  assert.equal(animation.api[0].body.file_name, 'animation.gif');
+  assert.equal(animation.api[0].body.caption, 'animation');
+
+  const long = 'x'.repeat(1999) + '\u{1F600}';
+  const overflow = await runPacket(home, deliveryPacket(long, [file]));
+  assert.equal(overflow.code, 0, overflow.stderr);
+  assert.deepEqual(overflow.api.map(call => call.url.split('/').at(-1)), ['sendMessage', 'sendMessage', 'sendFile']);
+  assert.equal(overflow.api[0].body.text + overflow.api[1].body.text, long);
+  assert.equal(overflow.api[1].body.text, '\u{1F600}');
+  assert.equal(overflow.api[2].body.caption, undefined);
+});
+
+test('C4 stdin reads staged files from the projected component data directory', async t => {
+  const home = makeTempHome();
+  t.after(() => cleanupDir(home));
+  const dataDir = path.join(home, DATA_SUBDIR);
+  writeConfig(home, { botToken: 'test-token' });
+  writeRuntimeFiles(home);
+  const stagedDir = path.join(dataDir, '.c4-outbound', 'a'.repeat(32));
+  fs.mkdirSync(stagedDir, { recursive: true });
+  const file = { kind: 'file', path: path.join(stagedDir, 'staged.txt'), name: 'staged.txt' };
+  fs.writeFileSync(file.path, 'staged');
+  const result = await runPacket(home, deliveryPacket('', [file]), {
+    ZYLOS_DIR: path.join(home, 'zylos'), ZYLOS_DATA_DIR: dataDir
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.api.length, 1);
+  assert.equal(result.api[0].body.file.bytes, Buffer.from('staged').toString('hex'));
+  assert.equal(result.calls.length, 2);
+});
+
+test('C4 stdin preserves plain text and skip and rejects bad packets before delivery', async t => {
+  const home = makeTempHome();
+  t.after(() => cleanupDir(home));
+  writeConfig(home, { botToken: 'test-token' });
+  writeRuntimeFiles(home);
+
+  const text = await runPacket(home, deliveryPacket('plain **text**'));
+  assert.equal(text.code, 0, text.stderr);
+  assert.deepEqual(text.api[0].body, { chat_id: 'chat1', text: 'plain text' });
+  const skip = await runPacket(home, deliveryPacket('[SKIP]'));
+  assert.equal(skip.receipt.status, 'skipped');
+  assert.deepEqual(skip.calls, []);
+
+  for (const packet of [
+    { ...deliveryPacket('body'), channel: 'another' },
+    { ...deliveryPacket('body'), c4_id: '9223372036854775808' },
+    deliveryPacket('body', []),
+    deliveryPacket('body', Array(11).fill({ kind: 'file', path: '/tmp/a.txt', name: 'a.txt' })),
+    deliveryPacket('body', [{ kind: 'file', path: 'a.txt', name: 'a.txt' }])
+  ]) {
+    const result = await runPacket(home, packet);
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.calls, []);
+  }
+});
+
+test('C4 stdin preflights every attachment, enforces outbound policy and reports partial delivery', async t => {
+  const home = makeTempHome();
+  t.after(() => cleanupDir(home));
+  writeConfig(home, { botToken: 'test-token' });
+  writeRuntimeFiles(home);
+  const first = { kind: 'file', path: path.join(home, 'first.txt'), name: 'first.txt' };
+  const second = { kind: 'file', path: path.join(home, 'second.txt'), name: 'second.txt' };
+  fs.writeFileSync(first.path, 'first');
+
+  const missing = await runPacket(home, deliveryPacket('x'.repeat(2001), [first, second]));
+  assert.equal(missing.code, 1);
+  assert.match(missing.receipt.error, /Attachment 2 refused/);
+  assert.equal(missing.receipt.attachmentsSent, 0);
+  assert.deepEqual(missing.calls, []);
+
+  fs.writeFileSync(second.path, 'second');
+  const partial = await runPacket(home, deliveryPacket('body', [first, second]), { ZALO_FAIL_UPLOAD: '2' });
+  assert.equal(partial.code, 1);
+  assert.equal(partial.receipt.status, 'failed');
+  assert.equal(partial.receipt.attachmentsSent, 1);
+  assert.equal(partial.receipt.attachments, 2);
+  assert.deepEqual(partial.receipt.messageIds, ['upload-1']);
+
+  writeConfig(home, { botToken: 'test-token', dmPolicy: 'disabled' });
+  const blocked = await runPacket(home, deliveryPacket('body', [first]));
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.receipt.error, /outbound blocked/);
+  assert.deepEqual(blocked.calls, []);
 });
 
 test('send script sends text chunks and records outgoing messages', async () => {

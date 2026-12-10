@@ -111,7 +111,7 @@ function extensionFromPathOrUrl(value) {
   return '';
 }
 
-function imageTypeFromMagic(buffer) {
+export function imageTypeFromMagic(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 4) return '';
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
   if (
